@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Automação de rotinas de suporte com Shell e Python | Fernando Saraiva</title>
+<meta name="description" content="Scripts de automação para atualização de bases, limpeza de logs, backup, status de unidades remotas e diagnóstico de rede e periféricos.">
+<meta name="theme-color" content="#0b1220">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<a class="skip" href="#conteudo">Pular para o conteúdo</a>
+<header class="topbar"><div class="wrap topbar__inner">
+  <a href="../index.html" class="brand" aria-label="Voltar ao início"><span class="brand__prompt">~$</span> fernando<span class="brand__dot">.</span>saraiva</a>
+  <a class="menu__cta back" href="../index.html#cases">← Todos os projetos</a>
+</div></header>
+<main id="conteudo" class="case">
+<div class="wrap case__wrap">
+<p class="eyebrow">Automação · Shell Script · Python</p>
+<h1>Automação de rotinas de suporte com Shell e Python</h1>
+<p class="case__lead">Conjunto de scripts em Shell e Python que automatiza as rotinas repetitivas do suporte em dezenas de unidades remotas: atualização de base de dados, limpeza de logs, backup, status das unidades e diagnóstico de rede e periféricos. As automações de rede eliminaram 60% das tarefas manuais.</p>
+<ul class="tags case__tags" aria-label="Tecnologias"><li>Shell Script</li><li>Python</li><li>Linux</li><li>Cron</li><li>Ansible</li><li>Bacula</li><li>Sockets</li></ul>
+<p class="case__status"><strong>Situação:</strong> parte em produção, parte em desenho. As rotinas abaixo estão marcadas conforme o estágio.</p>
+<div class="prose case__body">
+<h2>O problema</h2>
+<p>Cada unidade remota exigia as mesmas intervenções manuais: copiar a base atualizada de uma máquina para outras, conferir se o serviço voltou, limpar logs, verificar impressoras e sensores, diagnosticar a rede. Era trabalho repetitivo, sujeito a erro e dependente de deslocamento.</p>
+
+<h2>Rotinas</h2>
+
+<h3>1. Atualização distribuída de base de dados <span class="badge">em desenho</span></h3>
+<p>Dois scripts cooperam: um no host de origem e outro no destino.</p>
+<table>
+<thead><tr><th>Etapa</th><th>Função</th></tr></thead>
+<tbody>
+<tr><td>Escuta</td><td>De hora em hora, testa se o host de referência responde e registra mudança de estado (subiu ou caiu)</td></tr>
+<tr><td>Verifica</td><td>Varre os hosts e devolve o primeiro com a base atualizada</td></tr>
+<tr><td>Compacta</td><td>Para o serviço no host de origem, compacta as mídias em um <code>.tar.gz</code> e devolve o arquivo ao terminar</td></tr>
+<tr><td>Envia</td><td>Distribui o arquivo para os hosts de destino de cada unidade</td></tr>
+<tr><td>Verifica arquivo</td><td>No destino, confere se o pacote chegou</td></tr>
+<tr><td>Atualiza</td><td>Para o serviço, descompacta no diretório da aplicação e devolve OK ou falha</td></tr>
+<tr><td>Reinicia</td><td>Só sobe o serviço de volta se a atualização retornou OK</td></tr>
+<tr><td>Confirma</td><td>A cada 2 horas, lê o log para confirmar que as mensagens estão sendo atualizadas</td></tr>
+</tbody></table>
+
+<h3>2. Varredura e limpeza de logs <span class="badge">em desenho</span></h3>
+<p>Uma função mede o tamanho da pasta de logs e lista arquivos com mais de 10 dias. Outra remove os antigos, mantendo o disco sob controle sem intervenção.</p>
+
+<h3>3. Backup diário comprimido <span class="badge">em desenho</span></h3>
+<p>Backup diário da pasta da aplicação, enviado para fora da máquina. Avaliei também um snapshot do Linux no momento do dia, como se fosse uma máquina virtual, para restaurar o estado completo. Em paralelo, planejei a implantação do Ansible e do Bacula para padronizar a gestão das máquinas.</p>
+
+<h3>4. Status das unidades remotas <span class="badge">em desenho</span></h3>
+<p>Cada unidade grava seu status a cada 30 minutos em um diretório mapeado do servidor local. Um script lê o mapeamento, extrai o estado do log com <code>cat</code> e <code>grep</code> e salva em um arquivo. Um servidor web regenera um HTML com base nesses arquivos. Uma caixa de texto permite ao técnico registrar o número do chamado e o motivo de uma unidade estar parada.</p>
+
+<h3>5. Scripts de suporte e diagnóstico <span class="badge">em desenho</span></h3>
+<ul>
+  <li>Teste e cadastro de impressora: teste por TTY, por USB e adição da impressora.</li>
+  <li>Verificação de rede externa e de rede interna.</li>
+  <li>Verificação de sensores e barreiras: envia um <code>hexdump</code> pela comunicação com o controlador (PLC) e analisa se a resposta veio vazia ou não.</li>
+  <li>Teste de teclado.</li>
+</ul>
+
+<h2>Princípios</h2>
+<ul>
+  <li><strong>Uma função, uma responsabilidade</strong>, e cada etapa devolve um estado claro (OK ou falha), para a seguinte decidir se continua.</li>
+  <li><strong>Nunca religar o serviço após falha</strong> de atualização.</li>
+  <li><strong>Shebang explícito e cabeçalho com versão</strong> em todo script, para que a equipe saiba qual interpretador roda e qual versão está em uso.</li>
+</ul>
+
+<h2>Resultado</h2>
+<ul>
+  <li>Automação de rotinas de rede com Python e Shell Script, eliminando <strong>60%</strong> das tarefas manuais e reduzindo falhas críticas.</li>
+  <li>Os scripts de diagnóstico e de status alimentam a visão da equipe de suporte, que passou a ver o estado das unidades sem depender de ligação.</li>
+</ul>
+</div>
+<nav class="case__nav" aria-label="Outros projetos">
+<a href="glpi-service-desk.html">Central de serviços de TI com GLPI</a>
+<a href="monitoramento-zabbix.html">Monitoramento ativo com Zabbix, Grafana e Telegram</a>
+<a href="plataforma-monitoramento.html">Plataforma integrada de monitoramento e gestão de ativos</a>
+</nav>
+<p class="case__note">Projeto de infraestrutura real, descrito sem nomes, endereços ou dados internos da organização.</p>
+</div>
+</main>
+<footer class="footer"><div class="wrap"><p>© <span id="ano">2026</span> Fernando Saraiva</p></div></footer>
+<script>document.getElementById('ano').textContent = new Date().getFullYear();</script>
+</body>
+</html>

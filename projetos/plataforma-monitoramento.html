@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plataforma integrada de monitoramento e gestão de ativos | Fernando Saraiva</title>
+<meta name="description" content="Stack Docker Compose com Nginx, Zabbix, Grafana, Nagios, GitLab CE, Portainer e Graylog, com redes segmentadas, TLS, backup e automação com Ansible.">
+<meta name="theme-color" content="#0b1220">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<a class="skip" href="#conteudo">Pular para o conteúdo</a>
+<header class="topbar"><div class="wrap topbar__inner">
+  <a href="../index.html" class="brand" aria-label="Voltar ao início"><span class="brand__prompt">~$</span> fernando<span class="brand__dot">.</span>saraiva</a>
+  <a class="menu__cta back" href="../index.html#cases">← Todos os projetos</a>
+</div></header>
+<main id="conteudo" class="case">
+<div class="wrap case__wrap">
+<p class="eyebrow">Docker · Infraestrutura como código</p>
+<h1>Plataforma integrada de monitoramento e gestão de ativos</h1>
+<p class="case__lead">Arquitetei, em Docker Compose, uma plataforma única de monitoramento, logs, CI/CD e gestão de ativos para a infraestrutura de TI e de sistemas inteligentes de transporte: versões fixas, redes segmentadas, TLS e segredos fora do repositório.</p>
+<ul class="tags case__tags" aria-label="Tecnologias"><li>Docker Compose</li><li>Nginx</li><li>Zabbix</li><li>Grafana</li><li>Nagios</li><li>GitLab CE</li><li>Portainer</li><li>Graylog</li><li>Ansible</li><li>PostgreSQL</li><li>Linux</li></ul>
+<p class="case__status"><strong>Situação:</strong> arquitetura v2 documentada e a stack principal no ar; parte da cobertura de monitoramento e da automação está marcada como planejada.</p>
+<div class="prose case__body">
+<h2>Objetivo</h2>
+<p>Substituir várias ferramentas soltas por uma stack única, reproduzível e documentada, que monitora servidores, rede, câmeras, geradores e sites remotos, centraliza os logs e hospeda o CI/CD interno.</p>
+
+<h2>Arquitetura</h2>
+<table>
+<thead><tr><th>Camada</th><th>Serviço</th><th>Função</th></tr></thead>
+<tbody>
+<tr><td>Entrada</td><td>Nginx</td><td>Proxy reverso com TLS, redireciona HTTP para HTTPS e publica os painéis por caminho</td></tr>
+<tr><td>Monitoramento</td><td>Zabbix (server e web) + PostgreSQL</td><td>Coleta por agente, SNMP e ICMP; template por tipo de ativo</td></tr>
+<tr><td>Disponibilidade</td><td>Nagios Core</td><td>Checks de serviços, URLs e máquinas Linux e Windows</td></tr>
+<tr><td>Visualização</td><td>Grafana</td><td>Dashboards sobre o Zabbix, com cadastro aberto e telemetria desligados</td></tr>
+<tr><td>Logs</td><td>Graylog + MongoDB + Data Node</td><td>Syslog, GELF e Beats, em rede interna isolada</td></tr>
+<tr><td>CI/CD</td><td>GitLab CE + Runner + Docker-in-Docker</td><td>Repositórios e pipelines internos</td></tr>
+<tr><td>Operação</td><td>Portainer</td><td>Gestão dos containers via TLS</td></tr>
+</tbody></table>
+
+<h2>Decisões de projeto</h2>
+<h3>Redes Docker segmentadas</h3>
+<ul>
+  <li><code>monitoring_net</code>: rede compartilhada dos serviços de aplicação.</li>
+  <li><code>db_net</code> (<code>internal: true</code>): o PostgreSQL não tem rota para fora e só é alcançado pelo Zabbix e, para um check de porta, pelo Nagios.</li>
+  <li><code>ci_net</code>: isola o Docker-in-Docker (privilegiado). Só o runner atravessa as duas redes.</li>
+</ul>
+
+<h3>Reprodutibilidade e segurança</h3>
+<ul>
+  <li><strong>Sem <code>:latest</code>.</strong> Versões e digests fixados no <code>.env</code>, e o compose se recusa a subir sem a tag. Um script grava o <code>versão@sha256</code> do que está rodando hoje.</li>
+  <li><strong>TLS em todo acesso web</strong>, com HSTS, <code>X-Content-Type-Options</code> e <code>server_tokens off</code>.</li>
+  <li><strong>Segredos em arquivo</strong> (<code>./secrets/</code>, fora do git), em vez de variáveis de ambiente visíveis no <code>docker inspect</code>.</li>
+  <li><strong>Hardening dos containers:</strong> <code>no-new-privileges</code>, Nginx com sistema de arquivos somente leitura e <code>cap_drop: ALL</code>, limites de memória, healthchecks com <code>depends_on: service_healthy</code> e logs com rotação.</li>
+  <li><strong>Superfície reduzida:</strong> painéis de apoio só em <code>127.0.0.1</code>, atrás do Nginx.</li>
+</ul>
+
+<h3>Servidor com duas placas de rede</h3>
+<p>O servidor atende duas redes que não podem se enxergar através dele. Resolvi com <em>policy routing</em>: <code>CONNMARK</code> marca a conexão pela interface de entrada, <code>ip rule fwmark</code> faz a resposta sair pela mesma interface, cada rede tem sua tabela de rotas e uma chain <code>MON_ISOLATE</code> no <code>DOCKER-USER</code> descarta o encaminhamento entre as placas. O script de aplicação tem modos de simulação, aplicação em runtime, persistência via systemd, status e remoção.</p>
+
+<h3>Backup e operação</h3>
+<p>Um script gera, por data, o dump do PostgreSQL (<code>pg_dump -Fc</code>), os arquivos dos volumes de Grafana, Nagios e Portainer e o backup nativo do GitLab, com retenção de 14 dias. O procedimento deixa explícito que o backup precisa ser copiado para fora do servidor e que restauração se testa. Documentei também atualização de versão, validação do Nagios antes de recarregar, rollback e um checklist pós-subida.</p>
+
+<h2>Automação e inventário</h2>
+<ul>
+  <li><strong>Ansible</strong> (container sob demanda) para dezenas de máquinas Linux de distribuições mistas: criação de usuário de automação com chave SSH, validação de acesso, baseline do sistema, agente Zabbix com PSK e autorregistro, relatório de atualizações e envio de logs via rsyslog.</li>
+  <li><strong>Inventário único</strong> em CSV, consolidado de 6 planilhas dispersas (centenas de equipamentos com nome e IP únicos). Dele saem a configuração do Nagios e a importação dos hosts no Zabbix, cada host com o gateway do site como parent. Também alimenta o GLPI por importação em CSV.</li>
+  <li>Durante a consolidação encontrei IPs repetidos, um conflito com o endereço do próprio servidor e credenciais gravadas nas planilhas. Nada disso foi copiado para a configuração, e a troca das credenciais ficou registrada como pendência.</li>
+</ul>
+
+<h2>Riscos mapeados</h2>
+<table>
+<thead><tr><th>Risco</th><th>Mitigação</th></tr></thead>
+<tbody>
+<tr><td>Portainer com acesso ao <code>docker.sock</code> equivale a root no host</td><td>Restringir por origem, senha forte, 2FA e manter atualizado</td></tr>
+<tr><td>Docker-in-Docker privilegiado</td><td>Isolado em rede própria; avaliar Kaniko ou Buildah</td></tr>
+<tr><td>Portas publicadas ignoram o <code>ufw</code></td><td>Usar <code>BIND_IP</code> e regras na chain <code>DOCKER-USER</code></td></tr>
+<tr><td>GitLab em HTTP</td><td>Colocar atrás do Nginx com TLS</td></tr>
+<tr><td>Senhas padrão de produtos</td><td>Trocar e criar usuários nominais com papéis</td></tr>
+</tbody></table>
+
+<h2>Próximos passos</h2>
+<ul>
+  <li>Concluir o cadastro dos dispositivos de campo e ativar a descoberta de rede.</li>
+  <li>Integrar alertas do Zabbix e do Nagios ao Telegram.</li>
+  <li>Emitir certificados por uma CA interna e levar o GitLab para TLS.</li>
+</ul>
+</div>
+<nav class="case__nav" aria-label="Outros projetos">
+<a href="glpi-service-desk.html">Central de serviços de TI com GLPI</a>
+<a href="monitoramento-zabbix.html">Monitoramento ativo com Zabbix, Grafana e Telegram</a>
+<a href="automacao-scripts.html">Automação de rotinas de suporte com Shell e Python</a>
+</nav>
+<p class="case__note">Projeto de infraestrutura real, descrito sem nomes, endereços ou dados internos da organização.</p>
+</div>
+</main>
+<footer class="footer"><div class="wrap"><p>© <span id="ano">2026</span> Fernando Saraiva</p></div></footer>
+<script>document.getElementById('ano').textContent = new Date().getFullYear();</script>
+</body>
+</html>

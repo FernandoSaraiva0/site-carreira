@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monitoramento ativo com Zabbix, Grafana e Telegram | Fernando Saraiva</title>
+<meta name="description" content="Monitoramento em tempo real com Zabbix, Grafana, Telegram e Python que reduziu em 80% o tempo de detecção e resposta a incidentes.">
+<meta name="theme-color" content="#0b1220">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<a class="skip" href="#conteudo">Pular para o conteúdo</a>
+<header class="topbar"><div class="wrap topbar__inner">
+  <a href="../index.html" class="brand" aria-label="Voltar ao início"><span class="brand__prompt">~$</span> fernando<span class="brand__dot">.</span>saraiva</a>
+  <a class="menu__cta back" href="../index.html#cases">← Todos os projetos</a>
+</div></header>
+<main id="conteudo" class="case">
+<div class="wrap case__wrap">
+<p class="eyebrow">Monitoramento · Observabilidade</p>
+<h1>Monitoramento ativo com Zabbix, Grafana e Telegram</h1>
+<p class="case__lead">Liderei a implantação do monitoramento ativo da infraestrutura de rede e de TI de uma operação com muitos sites remotos. O tempo de detecção de falhas e de resposta a incidentes caiu 80%.</p>
+<ul class="tags case__tags" aria-label="Tecnologias"><li>Zabbix</li><li>Grafana</li><li>Telegram</li><li>Python</li><li>SNMP</li><li>ICMP</li><li>Templates</li></ul>
+<p class="case__status"><strong>Situação:</strong> em produção; novas classes de dispositivos e a descoberta automática de rede seguem sendo incorporadas.</p>
+<div class="prose case__body">
+<h2>O problema</h2>
+<p>As falhas eram descobertas quando alguém ligava ou reclamava. Em uma operação com dezenas de sites remotos, links, câmeras, rádios, switches e computadores de campo, isso significava horas até a equipe saber que algo caiu.</p>
+
+<h2>Abordagem</h2>
+<ol class="steps">
+  <li><strong>Mapear o que importa.</strong> Classifiquei os ativos por tipo e defini o que medir em cada um, em vez de aplicar um template único em tudo.</li>
+  <li><strong>Criar templates por classe de ativo</strong> no Zabbix (tabela abaixo).</li>
+  <li><strong>Alertar onde a equipe já está.</strong> Notificações no Telegram, escritas em Python, com o contexto necessário para agir sem abrir o painel.</li>
+  <li><strong>Mostrar a visão geral.</strong> Dashboards no Grafana usando o Zabbix como fonte de dados, com usuário somente leitura provisionado por arquivo.</li>
+  <li><strong>Evitar tempestade de alertas.</strong> Cada host tem o gateway do seu site como dependência (parent), então a queda de um link gera um alerta, e não centenas.</li>
+</ol>
+
+<h2>Templates por classe de ativo</h2>
+<table>
+<thead><tr><th>Classe</th><th>O que é monitorado</th></tr></thead>
+<tbody>
+<tr><td>Câmeras, antenas e equipamentos de campo</td><td>Disponibilidade (ping)</td></tr>
+<tr><td>Computadores de campo</td><td>Duas placas de rede, CPU, memória, disco e serviços</td></tr>
+<tr><td>Servidores locais</td><td>CPU, memória, disco, serviços e rede interna e externa</td></tr>
+<tr><td>Estações administrativas</td><td>CPU, memória e disco</td></tr>
+<tr><td>Relógios de ponto, cofres e periféricos</td><td>Disponibilidade (ping)</td></tr>
+<tr><td>Torres de comunicação</td><td>Switch, câmera, rádios e consumo de banda</td></tr>
+</tbody></table>
+
+<h2>Organização dos hosts</h2>
+<ul>
+  <li>Grupos por local (<code>Site/&lt;nome&gt;</code>) e por tipo de ativo (<code>Tipo/&lt;tipo&gt;</code>), o que permite filtrar painéis e alertas por qualquer dos dois eixos.</li>
+  <li>Importação em lote por script via API do Zabbix, a partir de um inventário único em CSV, para não cadastrar centenas de hosts na mão.</li>
+  <li>Descoberta de rede em várias sub-redes para encontrar equipamentos não inventariados.</li>
+</ul>
+
+<h2>Resultado</h2>
+<ul>
+  <li><strong>80%</strong> menos tempo para detectar falhas e responder a incidentes.</li>
+  <li>Base de templates e de inventário reaproveitada depois na plataforma de monitoramento e na automação de rotinas (veja os outros projetos).</li>
+</ul>
+</div>
+<nav class="case__nav" aria-label="Outros projetos">
+<a href="glpi-service-desk.html">Central de serviços de TI com GLPI</a>
+<a href="plataforma-monitoramento.html">Plataforma integrada de monitoramento e gestão de ativos</a>
+<a href="automacao-scripts.html">Automação de rotinas de suporte com Shell e Python</a>
+</nav>
+<p class="case__note">Projeto de infraestrutura real, descrito sem nomes, endereços ou dados internos da organização.</p>
+</div>
+</main>
+<footer class="footer"><div class="wrap"><p>© <span id="ano">2026</span> Fernando Saraiva</p></div></footer>
+<script>document.getElementById('ano').textContent = new Date().getFullYear();</script>
+</body>
+</html>

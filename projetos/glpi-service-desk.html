@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Central de serviços de TI com GLPI | Fernando Saraiva</title>
+<meta name="description" content="Projeto de central de serviços GLPI: entidades por polo, 47 regras de aprovação hierárquica, SLA/OLA calibrados com dados reais e notificações via webhook.">
+<meta name="theme-color" content="#0b1220">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<a class="skip" href="#conteudo">Pular para o conteúdo</a>
+<header class="topbar"><div class="wrap topbar__inner">
+  <a href="../index.html" class="brand" aria-label="Voltar ao início"><span class="brand__prompt">~$</span> fernando<span class="brand__dot">.</span>saraiva</a>
+  <a class="menu__cta back" href="../index.html#cases">← Todos os projetos</a>
+</div></header>
+<main id="conteudo" class="case">
+<div class="wrap case__wrap">
+<p class="eyebrow">ITSM · Service Desk</p>
+<h1>Central de serviços de TI com GLPI</h1>
+<p class="case__lead">Projetei e documentei a configuração completa de uma central de serviços GLPI para uma operação com 10 polos: estrutura de entidades, cadeia de aprovação, notificações, base de conhecimento e metas de SLA/OLA calibradas com dados reais de atendimento.</p>
+<ul class="tags case__tags" aria-label="Tecnologias"><li>GLPI 11</li><li>ITIL</li><li>SLA/OLA</li><li>Webhooks</li><li>Microsoft Teams</li><li>Business Rules</li><li>Forms</li></ul>
+<p class="case__status"><strong>Situação:</strong> configuração documentada passo a passo e em implantação; contratos de OLA com fornecedores ainda em negociação.</p>
+<div class="prose case__body">
+<h2>O problema</h2>
+<p>O atendimento de TI e de elétrica corria por mensagens de grupo e planilhas. Havia cauda longa de chamados demorados, nenhuma medição de prazo e pedidos de acesso a sistemas sem trilha de aprovação. Faltava uma ferramenta que organizasse o atendimento por localidade e provasse o que estava sendo cumprido.</p>
+
+<h2>O que foi construído</h2>
+<div class="cols">
+<ul class="clean">
+  <li><strong>Entidades e locais.</strong> Entidade raiz, infraestrutura central e 10 polos, cada um com notificações, calendário e regras próprios. Transferência automática de equipamentos entre entidades.</li>
+  <li><strong>Notificações por entidade.</strong> Prefixo no assunto (ex.: <code>[P1]</code>), assinatura e remetente por polo.</li>
+  <li><strong>Aprovação hierárquica de chamados.</strong> Um fluxo único, do operador até a gerência, aplicado em toda a organização.</li>
+</ul>
+<ul class="clean">
+  <li><strong>Notificação de grupo por e-mail e no Microsoft Teams.</strong> Aviso de novos chamados para a equipe técnica e de aprovações pendentes para as chefias.</li>
+  <li><strong>Base de conhecimento.</strong> FAQ construída a partir de cerca de 2 anos de histórico real de atendimento (operação, TI e elétrica).</li>
+  <li><strong>Plano de SLA e OLA</strong> com calendários, 4 níveis de prioridade e escalonamento automático.</li>
+</ul>
+</div>
+
+<h2>Decisões técnicas</h2>
+<h3>Aprovação por grupo, em um único fluxo</h3>
+<p>Cada usuário pertence a exatamente um grupo de cargo (9 na linha de operação, 4 na de TI). A regra usa o grupo do solicitante como critério e pede aprovação ao grupo do nível imediatamente acima, usando a aprovação em grupo nativa do GLPI 10.1+. O sistema alvo (por exemplo, um sistema corporativo) não muda o aprovador, só o cargo de quem pede.</p>
+<table>
+<thead><tr><th>Bloco de regras</th><th>Cálculo</th><th>Regras</th></tr></thead>
+<tbody>
+<tr><td>Linha de operação</td><td>5 categorias com aprovação × 8 níveis</td><td>40</td></tr>
+<tr><td>Linha de TI</td><td>2 categorias × 3 níveis</td><td>6</td></tr>
+<tr><td>Fechamento por rejeição</td><td>1 regra única, vale para todos os casos</td><td>1</td></tr>
+<tr><td><strong>Total</strong></td><td></td><td><strong>47</strong></td></tr>
+</tbody></table>
+<p>O motor de regras do GLPI não aceita <code>OR</code> entre valores de um mesmo critério, limitação confirmada na documentação e no fórum oficial. Em vez de contornar com configurações frágeis, criei a primeira regra completa e usei a duplicação em massa para gerar as demais, trocando apenas a categoria ou o par solicitante/aprovador. A categoria "reset de senha" ficou de fora da aprovação, por ser de baixo risco.</p>
+
+<h3>Formulário com visibilidade condicional</h3>
+<p>No formulário de abertura, o anexo de "de acordo" aparece como obrigatório só para cadastro, afastamento e alteração de acesso, fica oculto no reset de senha e é opcional (com justificativa obrigatória) para inclusão e bloqueio de funcionalidade. Quando o próprio gestor abre o chamado, o anexo é dispensado.</p>
+
+<h3>Webhooks no Teams via Workflows</h3>
+<p>O método antigo de "Incoming Webhook" do Teams foi descontinuado, então usei o modelo "Post to a channel when a webhook request is received", do Workflows. O GLPI chama o fluxo com um payload customizado:</p>
+<pre><code>{
+  "text": "🆕 **Novo chamado — TI**\n\n**Chamado:** #{{ item.id }} - {{ item.name }}\n**Categoria:** {{ item.category.name }}\n**Solicitante:** {{ item.requester.name }}\n**Entidade/Polo:** {{ item.entity.completename }}\n**Prioridade:** {{ item.priority.name }}\n\n[Abrir chamado no GLPI]({{ item.link }})"
+}</code></pre>
+<p>Avaliei aprovar com um clique direto no Teams (Adaptive Card). Exigiria um segundo fluxo no Power Automate chamando a API REST do GLPI com tokens próprios, ou seja, uma integração customizada. Optei por avisar que há aprovação pendente e deixar a decisão no GLPI. Também decidi não contratar o plano pago só para aprovar por e-mail, porque o ganho não justificava o custo mensal.</p>
+
+<h2>SLA e OLA calibrados com dados reais</h2>
+<p>Medi o baseline no histórico de atendimento: a mediana de primeira resposta era de 85 minutos e a de resolução, de 3h28, com cauda de mais de 18 horas. As metas abaixo são mais agressivas para o que trava a operação e mais folgadas para o resto.</p>
+<table>
+<thead><tr><th>Prioridade</th><th>Calendário</th><th>1ª resposta</th><th>Resolução</th></tr></thead>
+<tbody>
+<tr><td>Crítico</td><td>24/7 (plantão fora do horário comercial)</td><td>15 min</td><td>2 h</td></tr>
+<tr><td>Alto</td><td>Comercial, com plantão fora dele</td><td>30 min</td><td>4 h</td></tr>
+<tr><td>Médio</td><td>Comercial</td><td>2 h</td><td>8 h úteis</td></tr>
+<tr><td>Baixo</td><td>Comercial</td><td>4 h</td><td>24 h úteis</td></tr>
+</tbody></table>
+<p>O OLA sustenta o SLA por dentro: cada nível (técnico, analista, coordenação ou fornecedor) tem um prazo de assumir menor que o total, para sobrar tempo de escalonar. O escalonamento dispara alertas em 50%, 75% e 90% do prazo consumido, subindo da equipe técnica para a coordenação e depois para a gerência.</p>
+
+<h2>Resultado e próximos passos</h2>
+<ul>
+  <li>Estrutura, regras, notificações e SLA documentados de ponta a ponta, em formato replicável para outra organização.</li>
+  <li>Pendentes: formalizar o OLA com os fornecedores externos, transformar o plantão em grupo do GLPI e revisar as metas críticas após 3 meses de operação.</li>
+</ul>
+</div>
+<nav class="case__nav" aria-label="Outros projetos">
+<a href="monitoramento-zabbix.html">Monitoramento ativo com Zabbix, Grafana e Telegram</a>
+<a href="plataforma-monitoramento.html">Plataforma integrada de monitoramento e gestão de ativos</a>
+<a href="automacao-scripts.html">Automação de rotinas de suporte com Shell e Python</a>
+</nav>
+<p class="case__note">Projeto de infraestrutura real, descrito sem nomes, endereços ou dados internos da organização.</p>
+</div>
+</main>
+<footer class="footer"><div class="wrap"><p>© <span id="ano">2026</span> Fernando Saraiva</p></div></footer>
+<script>document.getElementById('ano').textContent = new Date().getFullYear();</script>
+</body>
+</html>
