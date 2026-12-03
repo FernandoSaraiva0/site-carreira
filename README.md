@@ -1,8 +1,8 @@
-# Fernando Saraiva | Currículo online
+# Fernando Saraiva | Site pessoal
 
-Site pessoal de carreira em TI (infraestrutura, redes e DevOps): sobre mim, experiência, habilidades, projetos, formação, contato e currículo em PDF.
+Página pessoal com três seções: projetos, blog e contato. Site estático em HTML e CSS, sem etapa de build. Publicado no Netlify.
 
-Site estático em HTML, CSS e um pouco de JavaScript, sem etapa de build. Publicado no Netlify.
+O currículo não fica no site. Quem quiser recebe por e-mail, pelo botão da seção Contato.
 
 ## Rodar localmente
 
@@ -11,6 +11,4 @@ python3 -m http.server 8000
 # abra http://localhost:8000
 ```
 
-## Atualizar o currículo
-
-Edite `curriculo.html` e gere o PDF de novo em `assets/curriculo-fernando-saraiva.pdf` (Imprimir > Salvar como PDF no navegador).
+Tokens de design e regras de componentes: `DESIGN.md`.
