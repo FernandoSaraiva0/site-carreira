@@ -235,3 +235,9 @@ h1, h2, h3 { line-height: 1.2; margin: 0; }
 .case__nav a { padding: 12px 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); text-decoration: none; color: var(--text); font-weight: 500; }
 .case__nav a:hover { border-color: var(--accent); }
 .case__note { color: var(--muted); font-size: .85rem; }
+
+.script { border: 1px solid var(--border); border-radius: 10px; background: var(--surface); margin: 10px 0; padding: 0 16px; }
+.script summary { cursor: pointer; padding: 14px 0; font-weight: 600; color: var(--text); }
+.script[open] summary { border-bottom: 1px solid var(--border); margin-bottom: 12px; }
+.script pre { max-height: 420px; }
+.script > p:last-child { margin-bottom: 14px; }

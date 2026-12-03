@@ -89,7 +89,222 @@
   <li>Integrar alertas do Zabbix e do Nagios ao Telegram.</li>
   <li>Emitir certificados por uma CA interna e levar o GitLab para TLS.</li>
 </ul>
-</div>
+<h2>Scripts</h2><p>Versões generalizadas de scripts que uso. Sem endereços, hosts ou credenciais: tudo vem de argumentos ou variáveis de ambiente.</p>
+<details class="script"><summary><code>pin-versions.sh</code></summary><p>Lê os containers em execução e grava no .env a versão e o digest de cada imagem, para fixar o que roda hoje antes de migrar. Avisa se Zabbix server e web estiverem em versões diferentes.</p><pre><code>#!/usr/bin/env bash
+# Lê os containers que estão rodando AGORA e imprime as linhas do .env com a
+# versão detectada + digest da imagem (pin imutável: &lt;versão&gt;@sha256:...).
+# Rode na stack ATUAL, antes de migrar:   scripts/pin-versions.sh &gt;&gt; .env
+set -uo pipefail
+
+digest() {   # $1 = container
+  local img
+  img=$(docker inspect -f &#x27;{{.Image}}&#x27; &quot;$1&quot; 2&gt;/dev/null) || return 0
+  docker image inspect -f &#x27;{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}&#x27; &quot;$img&quot; 2&gt;/dev/null | sed &#x27;s/.*@//&#x27;
+}
+cfg_tag() {  # tag configurada no container (fallback quando a versão não é detectada)
+  docker inspect -f &#x27;{{.Config.Image}}&#x27; &quot;$1&quot; 2&gt;/dev/null | awk -F: &#x27;{print $NF}&#x27;
+}
+emit() {     # $1=VAR $2=container $3=versão-detectada(ou vazio)
+  local var=&quot;$1&quot; ctn=&quot;$2&quot; ver=&quot;$3&quot; dg tag
+  if ! docker inspect &quot;$ctn&quot; &gt;/dev/null 2&gt;&amp;1; then
+    echo &quot;# $var: container &#x27;$ctn&#x27; não encontrado&quot; &gt;&amp;2; echo &quot;$var=&quot;; return
+  fi
+  dg=$(digest &quot;$ctn&quot;)
+  tag=&quot;${ver:-$(cfg_tag &quot;$ctn&quot;)}&quot;
+  [[ -z &quot;$ver&quot; ]] &amp;&amp; echo &quot;# $var: versão não detectada, usando a tag configurada ($tag) - troque por uma versão explícita&quot; &gt;&amp;2
+  if [[ -n &quot;$dg&quot; ]]; then echo &quot;$var=${tag}@${dg}&quot;; else echo &quot;$var=${tag}&quot;; fi
+}
+
+PG=$(docker exec zabbix-postgres-db postgres --version 2&gt;/dev/null | grep -oE &#x27;[0-9]+\.[0-9]+&#x27; | head -1)
+ZS=$(docker exec zabbix-server zabbix_server -V 2&gt;/dev/null | head -1 | grep -oE &#x27;[0-9]+\.[0-9]+\.[0-9]+&#x27; | head -1)
+ZW=$(docker exec zabbix-web zabbix_server -V 2&gt;/dev/null | head -1 | grep -oE &#x27;[0-9]+\.[0-9]+\.[0-9]+&#x27; | head -1)
+GF=$(docker exec grafana wget -qO- http://127.0.0.1:3000/grafana/api/health 2&gt;/dev/null | grep -oE &#x27;&quot;version&quot;: *&quot;[^&quot;]+&quot;&#x27; | grep -oE &#x27;[0-9]+\.[0-9]+\.[0-9]+&#x27; | head -1)
+NG=$(docker exec monitoring-nginx nginx -v 2&gt;&amp;1 | grep -oE &#x27;[0-9]+\.[0-9]+\.[0-9]+&#x27; | head -1)
+GL=$(docker exec gitlab cat /opt/gitlab/embedded/service/gitlab-rails/VERSION 2&gt;/dev/null | tr -d &#x27;[:space:]&#x27;)
+DD=$(docker exec docker-dind docker version --format &#x27;{{.Server.Version}}&#x27; 2&gt;/dev/null | tr -d &#x27;[:space:]&#x27;)
+RN=$(docker exec gitlab-runner gitlab-runner --version 2&gt;/dev/null | grep -i &#x27;^Version&#x27; | grep -oE &#x27;[0-9]+\.[0-9]+\.[0-9]+&#x27; | head -1)
+NA=$(docker exec nagios-core /opt/nagios/bin/nagios --version 2&gt;/dev/null | grep -oE &#x27;Nagios Core [0-9.]+&#x27; | grep -oE &#x27;[0-9.]+$&#x27; | head -1)
+
+echo &quot;# --- gerado por pin-versions.sh em $(date -u +%FT%TZ) ---&quot;
+emit NGINX_TAG        monitoring-nginx     &quot;${NG:+${NG}-alpine}&quot;
+emit POSTGRES_TAG     zabbix-postgres-db   &quot;${PG:+${PG}-alpine}&quot;
+emit ZABBIX_SERVER_TAG zabbix-server       &quot;${ZS:+alpine-${ZS}}&quot;
+emit ZABBIX_WEB_TAG   zabbix-web           &quot;${ZW:+alpine-${ZW}}&quot;
+emit GRAFANA_TAG      grafana              &quot;${GF}&quot;
+emit NAGIOS_TAG       nagios-core          &quot;${NA}&quot;
+emit GITLAB_TAG       gitlab               &quot;${GL:+${GL}-ce.0}&quot;
+emit DIND_TAG         docker-dind          &quot;${DD:+${DD}-dind}&quot;
+emit RUNNER_TAG       gitlab-runner        &quot;${RN:+v${RN}}&quot;
+echo &quot;PORTAINER_TAG=lts&quot;
+
+# Aviso útil: server e web do Zabbix precisam estar na MESMA versão
+if [[ -n &quot;$ZS&quot; &amp;&amp; -n &quot;$ZW&quot; &amp;&amp; &quot;$ZS&quot; != &quot;$ZW&quot; ]]; then
+  echo &quot;# ATENCAO: zabbix-server ($ZS) e zabbix-web ($ZW) estão em versões diferentes&quot; &gt;&amp;2
+fi
+</code></pre><p><a href="../scripts/pin-versions.sh" download>Baixar pin-versions.sh</a></p></details>
+<details class="script"><summary><code>backup-stack.sh</code></summary><p>Backup antes de qualquer migração: pg_dump do Zabbix, volumes de Grafana, Nagios e Portainer, backup nativo do GitLab e retenção configurável.</p><pre><code>#!/usr/bin/env bash
+# Backup antes de qualquer migração/upgrade.
+#   - Zabbix: pg_dump (formato custom)
+#   - Volumes pequenos: grafana, nagios (etc/var), portainer, gitlab_config
+#   - GitLab: gitlab-backup nativo (fica no volume gitlab_data; cópia local aqui)
+# Uso: scripts/backup.sh            (BACKUP_DIR e RETENTION_DAYS opcionais)
+set -euo pipefail
+cd &quot;$(dirname &quot;$0&quot;)/..&quot;
+
+PROJECT=&quot;${COMPOSE_PROJECT_NAME:-monitoring_stack}&quot;
+BACKUP_DIR=&quot;${BACKUP_DIR:-./backups}&quot;
+RETENTION_DAYS=&quot;${RETENTION_DAYS:-14}&quot;
+DEST=&quot;${BACKUP_DIR}/$(date +%F_%H%M)&quot;
+umask 077
+mkdir -p &quot;$DEST&quot;
+
+echo &quot;&gt;&gt; Zabbix (pg_dump)&quot;
+docker exec zabbix-postgres-db pg_dump -U zabbix -Fc zabbix &gt; &quot;$DEST/zabbix.pgdump&quot;
+
+echo &quot;&gt;&gt; Volumes&quot;
+for v in grafana_data nagios_etc nagios_var portainer_data gitlab_config; do
+  if docker volume inspect &quot;${PROJECT}_${v}&quot; &gt;/dev/null 2&gt;&amp;1; then
+    docker run --rm -v &quot;${PROJECT}_${v}:/src:ro&quot; -v &quot;$(cd &quot;$DEST&quot; &amp;&amp; pwd):/dest&quot; \
+      alpine:3.20 tar czf &quot;/dest/${v}.tgz&quot; -C /src .
+    echo &quot;   ok ${v}&quot;
+  else
+    echo &quot;   (volume ${PROJECT}_${v} não existe, pulando)&quot;
+  fi
+done
+
+echo &quot;&gt;&gt; GitLab (backup nativo)&quot;
+if docker inspect gitlab &gt;/dev/null 2&gt;&amp;1; then
+  docker exec gitlab gitlab-backup create CRON=1
+  LAST=$(docker exec gitlab sh -c &#x27;ls -t /var/opt/gitlab/backups/*_gitlab_backup.tar | head -1&#x27;)
+  docker cp &quot;gitlab:${LAST}&quot; &quot;$DEST/&quot;
+fi
+
+echo &quot;&gt;&gt; Retenção: removendo backups com mais de ${RETENTION_DAYS} dias em ${BACKUP_DIR}&quot;
+find &quot;$BACKUP_DIR&quot; -mindepth 1 -maxdepth 1 -type d -mtime +&quot;$RETENTION_DAYS&quot; -exec rm -rf {} +
+
+echo &quot;Backup concluído em $DEST&quot;
+du -sh &quot;$DEST&quot;
+</code></pre><p><a href="../scripts/backup-stack.sh" download>Baixar backup-stack.sh</a></p></details>
+<details class="script"><summary><code>gen-nagios-inventory.py</code></summary><p>Gera a configuração do Nagios a partir do mesmo CSV, com hostgroups por site e tipo e o gateway de cada rede como parent, evitando enxurrada de alertas quando um link cai.</p><pre><code>#!/usr/bin/env python3
+&quot;&quot;&quot;Gera nagios_conf/inventario.cfg a partir de inventario/equipamentos.csv.
+
+    python3 scripts/gen-nagios-inventory.py            # grava nagios_conf/inventario.cfg
+    python3 scripts/gen-nagios-inventory.py --check    # só valida e mostra o resumo
+
+- Entram só as linhas com monitorar=sim. Para incluir/excluir um equipamento,
+  edite a coluna &quot;monitorar&quot; do CSV e gere de novo (não edite o .cfg à mão).
+- Hostgroups: site-&lt;site&gt; e tipo-&lt;tipo&gt;.
+- Cada host tem como &quot;parent&quot; o gateway da sua rede /24 (quando existe no CSV):
+  se o gateway cair, os demais aparecem como UNREACHABLE em vez de DOWN e não
+  geram uma enxurrada de alertas.
+- IPs que já existem em nagios_conf/hosts.cfg (escrito à mão) são ignorados.
+&quot;&quot;&quot;
+import argparse, csv, os, re, sys
+from collections import defaultdict
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), &quot;..&quot;)
+CSV_IN = os.path.join(ROOT, &quot;inventario&quot;, &quot;equipamentos.csv&quot;)
+HAND = os.path.join(ROOT, &quot;nagios_conf&quot;, &quot;hosts.cfg&quot;)
+OUT = os.path.join(ROOT, &quot;nagios_conf&quot;, &quot;inventario.cfg&quot;)
+# tipos que ganham serviço PING (RTT/perda) além do check de host
+PING_TIPOS = [&quot;gateway&quot;, &quot;firewall&quot;, &quot;switch&quot;, &quot;servidor&quot;, &quot;radio&quot;, &quot;ups&quot;, &quot;plc&quot;]
+
+
+def clean(s):
+    return re.sub(r&quot;[;#\\\n\r]&quot;, &quot; &quot;, s).strip()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split(&quot;\n&quot;)[0])
+    ap.add_argument(&quot;--check&quot;, action=&quot;store_true&quot;)
+    ap.add_argument(&quot;--csv&quot;, default=CSV_IN)
+    ap.add_argument(&quot;--out&quot;, default=OUT)
+    a = ap.parse_args()
+
+    with open(a.csv, encoding=&quot;utf-8&quot;) as f:
+        rows = list(csv.DictReader(f))
+
+    hand_ips = set()
+    if os.path.exists(HAND):
+        for m in re.finditer(r&quot;^\s*address\s+(\S+)&quot;, open(HAND, encoding=&quot;utf-8&quot;).read(), re.M):
+            hand_ips.add(m.group(1))
+
+    sel, skipped = [], defaultdict(int)
+    for r in rows:
+        if r[&quot;monitorar&quot;].strip().lower() != &quot;sim&quot;:
+            skipped[&quot;monitorar=nao&quot;] += 1
+        elif r[&quot;ip&quot;] in hand_ips:
+            skipped[&quot;já em hosts.cfg&quot;] += 1
+        else:
+            sel.append(r)
+
+    names = [r[&quot;hostname&quot;] for r in sel]
+    if len(set(names)) != len(names):
+        sys.exit(&quot;hostname repetido no CSV&quot;)
+    if len({r[&quot;ip&quot;] for r in sel}) != len(sel):
+        sys.exit(&quot;IP repetido entre linhas monitoradas&quot;)
+    for n in names:
+        if not re.fullmatch(r&quot;[a-z0-9][a-z0-9-]*&quot;, n):
+            sys.exit(f&quot;hostname inválido: {n}&quot;)
+
+    gw_by_net = {}
+    for r in sel:
+        if r[&quot;tipo&quot;] in (&quot;gateway&quot;, &quot;firewall&quot;) and r[&quot;ip&quot;].endswith(&quot;.9&quot;):
+            gw_by_net[r[&quot;ip&quot;].rsplit(&quot;.&quot;, 1)[0]] = r[&quot;hostname&quot;]
+
+    sites = sorted({r[&quot;site&quot;] for r in sel})
+    tipos = sorted({r[&quot;tipo&quot;] for r in sel})
+
+    o = [&quot;; GERADO por scripts/gen-nagios-inventory.py a partir de inventario/equipamentos.csv&quot;,
+         &quot;; NÃO edite este arquivo: altere o CSV e gere de novo.&quot;,
+         f&quot;; {len(sel)} equipamentos&quot;, &quot;&quot;]
+    o.append(&quot;&quot;&quot;define host {
+    name                    field-host
+    use                     stack-host
+    check_command           check-host-alive
+    check_interval          5
+    retry_interval          1
+    max_check_attempts      3
+    register                0
+}
+&quot;&quot;&quot;)
+    for p in sites:
+        o.append(f&quot;define hostgroup {{\n    hostgroup_name  site-{p.lower()}\n    alias           Site {p}\n}}\n&quot;)
+    for t in tipos:
+        o.append(f&quot;define hostgroup {{\n    hostgroup_name  tipo-{t}\n    alias           Tipo: {t}\n}}\n&quot;)
+
+    for r in sel:
+        net = r[&quot;ip&quot;].rsplit(&quot;.&quot;, 1)[0]
+        parent = gw_by_net.get(net)
+        o.append(&quot;define host {\n&quot;
+                 f&quot;    use         field-host\n&quot;
+                 f&quot;    host_name   {r[&#x27;hostname&#x27;]}\n&quot;
+                 f&quot;    alias       {clean(r[&#x27;descricao&#x27;])}\n&quot;
+                 f&quot;    address     {r[&#x27;ip&#x27;]}\n&quot;
+                 f&quot;    hostgroups  site-{r[&#x27;site&#x27;].lower()},tipo-{r[&#x27;tipo&#x27;]}\n&quot;
+                 + (f&quot;    parents     {parent}\n&quot; if parent and parent != r[&quot;hostname&quot;] else &quot;&quot;)
+                 + &quot;}\n&quot;)
+
+    used = [t for t in PING_TIPOS if t in tipos]
+    if used:
+        o.append(&quot;define service {\n    use                  generic-service\n&quot;
+                 f&quot;    hostgroup_name       {&#x27;,&#x27;.join(&#x27;tipo-&#x27; + t for t in used)}\n&quot;
+                 &quot;    service_description  PING\n&quot;
+                 &quot;    check_command        check_ping!100.0,20%!500.0,60%\n}\n&quot;)
+
+    text = &quot;\n&quot;.join(o)
+    print(f&quot;{len(sel)} hosts, {len(sites)} sites, {len(tipos)} tipos, &quot;
+          f&quot;{sum(1 for r in sel if gw_by_net.get(r[&#x27;ip&#x27;].rsplit(&#x27;.&#x27;,1)[0]))} com parent; &quot;
+          f&quot;ignorados: {dict(skipped)}&quot;)
+    if a.check:
+        return
+    with open(a.out, &quot;w&quot;, encoding=&quot;utf-8&quot;) as f:
+        f.write(text)
+    print(&quot;gravado:&quot;, os.path.relpath(a.out, ROOT))
+
+
+main()
+</code></pre><p><a href="../scripts/gen-nagios-inventory.py" download>Baixar gen-nagios-inventory.py</a></p></details></div>
 <nav class="case__nav" aria-label="Outros projetos">
 <a href="glpi-service-desk.html">Central de serviços de TI com GLPI</a>
 <a href="monitoramento-zabbix.html">Monitoramento ativo com Zabbix, Grafana e Telegram</a>
