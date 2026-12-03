@@ -83,7 +83,180 @@
   <li>Estrutura, regras, notificações e SLA documentados de ponta a ponta, em formato replicável para outra organização.</li>
   <li>Pendentes: formalizar o OLA com os fornecedores externos, transformar o plantão em grupo do GLPI e revisar as metas críticas após 3 meses de operação.</li>
 </ul>
-</div>
+<h2>Scripts</h2><p>Versões generalizadas de scripts que uso. Sem endereços, hosts ou credenciais: tudo vem de argumentos ou variáveis de ambiente.</p>
+<details class="script"><summary><code>glpi-import-assets.py</code></summary><p>Importa ativos de um CSV para o GLPI pela API REST: simulação por padrão, cria tipos, fabricantes, modelos e locais nos dropdowns, ignora itens existentes e avisa nomes e seriais duplicados.</p><pre><code>#!/usr/bin/env python3
+&quot;&quot;&quot;Importa ativos de um CSV para o GLPI pela API REST, com simulação por padrão.
+
+Colunas do CSV (separador &#x27;;&#x27;): name;type;manufacturer;model;location;serial;inventory;site;comment
+
+    # 1) simulação (padrão): valida o CSV e gera previa_importacao.csv, sem tocar no GLPI
+    python3 glpi-import-assets.py ativos.csv --entity &quot;Minha Organização&quot;
+
+    # 2) gravar de verdade
+    export GLPI_URL=https://glpi.exemplo.local GLPI_USER_TOKEN=... GLPI_APP_TOKEN=...
+    python3 glpi-import-assets.py ativos.csv --entity &quot;Minha Organização&quot; --apply
+
+    # cada ativo na entidade filha com o nome do seu &quot;site&quot;
+    python3 glpi-import-assets.py ativos.csv --entity &quot;Minha Organização&quot; --entity-per-site --apply
+
+- Itens com o mesmo nome já existentes na entidade são pulados: pode rodar mais de uma vez.
+- Tipo, fabricante, modelo e localização são criados nos dropdowns do GLPI se não existirem.
+- Avisa nomes e seriais duplicados no CSV antes de gravar. Tokens só por variável de ambiente.
+&quot;&quot;&quot;
+import argparse
+import csv
+import os
+import re
+import sys
+from collections import Counter
+
+import requests
+
+
+def clean(v):
+    s = re.sub(r&quot;\s+&quot;, &quot; &quot;, str(v or &quot;&quot;)).strip()
+    return s or None
+
+
+def read_csv(path):
+    with open(path, newline=&quot;&quot;, encoding=&quot;utf-8-sig&quot;) as f:
+        for r in csv.DictReader(f, delimiter=&quot;;&quot;):
+            r = {k.strip(): clean(v) for k, v in r.items() if k}
+            if r.get(&quot;name&quot;):
+                yield r
+
+
+class Glpi:
+    def __init__(self, url, user_token, app_token=None):
+        self.base = url.rstrip(&quot;/&quot;) + &quot;/apirest.php&quot;
+        self.s = requests.Session()
+        h = {&quot;Authorization&quot;: f&quot;user_token {user_token}&quot;}
+        if app_token:
+            h[&quot;App-Token&quot;] = app_token
+        r = self.s.get(f&quot;{self.base}/initSession&quot;, headers=h, timeout=30)
+        r.raise_for_status()
+        self.s.headers.update({&quot;Session-Token&quot;: r.json()[&quot;session_token&quot;],
+                               **({&quot;App-Token&quot;: app_token} if app_token else {})})
+        self.cache = {}
+
+    def _list(self, itemtype, params=None):
+        r = self.s.get(f&quot;{self.base}/{itemtype}&quot;, params=params or {}, timeout=60)
+        try:
+            data = r.json()
+        except ValueError:
+            sys.exit(f&quot;Resposta inválida do GLPI em {itemtype} (HTTP {r.status_code})&quot;)
+        if isinstance(data, list) and data and not isinstance(data[0], dict):
+            sys.exit(f&quot;GLPI recusou GET /{itemtype} (HTTP {r.status_code}): {data}&quot;)
+        return data if isinstance(data, list) else []
+
+    def entity(self, name):
+        for e in self._list(&quot;Entity&quot;, {&quot;range&quot;: &quot;0-2000&quot;}):
+            if e[&quot;name&quot;].strip().upper() == name.upper() or e[&quot;completename&quot;].strip().upper().endswith(name.upper()):
+                self.s.post(f&quot;{self.base}/changeActiveEntities&quot;,
+                            json={&quot;entities_id&quot;: e[&quot;id&quot;], &quot;is_recursive&quot;: True})
+                return e[&quot;id&quot;]
+        sys.exit(f&quot;Entidade &#x27;{name}&#x27; não encontrada (ou o token não tem acesso a ela).&quot;)
+
+    def children(self, root_id):
+        &quot;&quot;&quot;Entidades filhas (qualquer nível): {NOME_EM_MAIUSCULO: id}.&quot;&quot;&quot;
+        ents = self._list(&quot;Entity&quot;, {&quot;range&quot;: &quot;0-2000&quot;})
+        root = next((e for e in ents if e[&quot;id&quot;] == root_id), None)
+        prefix = (root[&quot;completename&quot;] + &quot; &gt; &quot;) if root else &quot;&quot;
+        return {e[&quot;name&quot;].strip().upper(): e[&quot;id&quot;] for e in ents if e[&quot;completename&quot;].startswith(prefix)}
+
+    def find(self, itemtype, name, entity_id=None):
+        hits = self._list(itemtype, {&quot;searchText[name]&quot;: name, &quot;range&quot;: &quot;0-50&quot;})
+        return next((x for x in hits if x[&quot;name&quot;].strip().upper() == name.upper()
+                     and (entity_id is None or x.get(&quot;entities_id&quot;) == entity_id)), None)
+
+    def dropdown(self, itemtype, name, entity_id=None):
+        &quot;&quot;&quot;Devolve o id do item de dropdown, criando-o se não existir (com cache).&quot;&quot;&quot;
+        if not name:
+            return 0
+        scope = entity_id if itemtype == &quot;Location&quot; else None
+        key = (itemtype, name.upper(), scope)
+        if key not in self.cache:
+            hit = self.find(itemtype, name, scope)
+            if hit:
+                self.cache[key] = hit[&quot;id&quot;]
+            else:
+                body = {&quot;name&quot;: name}
+                if scope is not None:
+                    body.update(entities_id=scope, is_recursive=1)
+                self.cache[key] = self.s.post(f&quot;{self.base}/{itemtype}&quot;, json={&quot;input&quot;: body}).json()[&quot;id&quot;]
+        return self.cache[key]
+
+    def create_asset(self, itemtype, a, entity_id):
+        if self.find(itemtype, a[&quot;name&quot;], entity_id):
+            return &quot;existe&quot;
+        low = itemtype.lower()
+        body = {
+            &quot;name&quot;: a[&quot;name&quot;], &quot;serial&quot;: a.get(&quot;serial&quot;) or &quot;&quot;, &quot;otherserial&quot;: a.get(&quot;inventory&quot;) or &quot;&quot;,
+            &quot;comment&quot;: a.get(&quot;comment&quot;) or &quot;&quot;, &quot;entities_id&quot;: entity_id,
+            &quot;manufacturers_id&quot;: self.dropdown(&quot;Manufacturer&quot;, a.get(&quot;manufacturer&quot;)),
+            &quot;locations_id&quot;: self.dropdown(&quot;Location&quot;, a.get(&quot;location&quot;), entity_id),
+            f&quot;{low}types_id&quot;: self.dropdown(f&quot;{itemtype}Type&quot;, a.get(&quot;type&quot;)),
+        }
+        if a.get(&quot;model&quot;):
+            body[f&quot;{low}models_id&quot;] = self.dropdown(f&quot;{itemtype}Model&quot;, a[&quot;model&quot;])
+        r = self.s.post(f&quot;{self.base}/{itemtype}&quot;, json={&quot;input&quot;: body})
+        return &quot;criado&quot; if r.status_code in (200, 201) else f&quot;ERRO {r.status_code}: {r.text[:120]}&quot;
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split(&quot;\n&quot;)[0])
+    ap.add_argument(&quot;csv&quot;)
+    ap.add_argument(&quot;--entity&quot;, required=True, help=&quot;entidade raiz de destino&quot;)
+    ap.add_argument(&quot;--entity-per-site&quot;, action=&quot;store_true&quot;,
+                    help=&quot;cada ativo vai para a entidade filha com o nome do seu &#x27;site&#x27;&quot;)
+    ap.add_argument(&quot;--itemtype&quot;, default=&quot;Peripheral&quot;,
+                    help=&quot;Peripheral, PDU, NetworkEquipment, PassiveDCEquipment (nome na API)&quot;)
+    ap.add_argument(&quot;--only-type&quot;, help=&#x27;importa só este tipo, ex.: &quot;Nobreak&quot;&#x27;)
+    ap.add_argument(&quot;--apply&quot;, action=&quot;store_true&quot;, help=&quot;grava no GLPI (sem isto é só simulação)&quot;)
+    ap.add_argument(&quot;--out&quot;, default=&quot;previa_importacao.csv&quot;)
+    a = ap.parse_args()
+
+    assets = list(read_csv(a.csv))
+    if a.only_type:
+        assets = [x for x in assets if (x.get(&quot;type&quot;) or &quot;&quot;).upper() == a.only_type.upper()]
+
+    names = Counter(x[&quot;name&quot;] for x in assets)
+    serials = Counter(x[&quot;serial&quot;] for x in assets if x.get(&quot;serial&quot;))
+    for x in assets:
+        x[&quot;warning&quot;] = &quot;; &quot;.join(filter(None, [
+            &quot;NOME DUPLICADO&quot; if names[x[&quot;name&quot;]] &gt; 1 else &quot;&quot;,
+            &quot;SERIAL DUPLICADO&quot; if x.get(&quot;serial&quot;) and serials[x[&quot;serial&quot;]] &gt; 1 else &quot;&quot;,
+            &quot;sem serial&quot; if not x.get(&quot;serial&quot;) else &quot;&quot;]))
+
+    if a.apply:
+        g = Glpi(os.environ[&quot;GLPI_URL&quot;], os.environ[&quot;GLPI_USER_TOKEN&quot;], os.environ.get(&quot;GLPI_APP_TOKEN&quot;))
+        root = g.entity(a.entity)
+        kids = g.children(root) if a.entity_per_site else {}
+        if a.entity_per_site:
+            missing = sorted({x.get(&quot;site&quot;) or &quot;&quot; for x in assets if (x.get(&quot;site&quot;) or &quot;&quot;).upper() not in kids})
+            if missing:
+                sys.exit(f&quot;Entidades filhas não encontradas para: {missing}. Nada foi gravado.&quot;)
+        for x in assets:
+            dest = kids[x[&quot;site&quot;].upper()] if a.entity_per_site else root
+            x[&quot;result&quot;] = g.create_asset(a.itemtype, x, dest)
+            print(x[&quot;name&quot;], x[&quot;result&quot;])
+    else:
+        for x in assets:
+            x[&quot;result&quot;] = &quot;simulação&quot;
+
+    cols = [&quot;result&quot;, &quot;site&quot;, &quot;name&quot;, &quot;type&quot;, &quot;manufacturer&quot;, &quot;model&quot;, &quot;location&quot;, &quot;serial&quot;, &quot;inventory&quot;, &quot;warning&quot;, &quot;comment&quot;]
+    with open(a.out, &quot;w&quot;, newline=&quot;&quot;, encoding=&quot;utf-8-sig&quot;) as f:
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction=&quot;ignore&quot;, delimiter=&quot;;&quot;)
+        w.writeheader()
+        w.writerows(assets)
+    print(f&quot;\n{len(assets)} ativos -&gt; {a.out}&quot;)
+    print(Counter(x.get(&quot;type&quot;) for x in assets))
+    print(&quot;Com aviso:&quot;, sum(1 for x in assets if x[&quot;warning&quot;]))
+
+
+if __name__ == &quot;__main__&quot;:
+    main()
+</code></pre><p><a href="../scripts/glpi-import-assets.py" download>Baixar glpi-import-assets.py</a></p></details></div>
 <nav class="case__nav" aria-label="Outros projetos">
 <a href="monitoramento-zabbix.html">Monitoramento ativo com Zabbix, Grafana e Telegram</a>
 <a href="plataforma-monitoramento.html">Plataforma integrada de monitoramento e gestão de ativos</a>

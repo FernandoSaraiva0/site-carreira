@@ -172,6 +172,126 @@ def main():
 
 main()
 </code></pre><p><a href="../scripts/zabbix-import-hosts.py" download>Baixar zabbix-import-hosts.py</a></p></details>
+<details class="script"><summary><code>zabbix-grafana-user.py</code></summary><p>Cria no Zabbix o usuário somente leitura que o Grafana usa como datasource, com grupo de permissões de leitura em todos os grupos de hosts. Pode rodar de novo para sincronizar permissões.</p><pre><code>#!/usr/bin/env python3
+&quot;&quot;&quot;Cria (ou atualiza) no Zabbix o usuário somente leitura usado pelo Grafana.
+
+- Cria o grupo de usuários &quot;Grafana-ReadOnly&quot; com permissão de LEITURA em todos
+  os grupos de hosts existentes.
+- Cria o usuário &quot;grafana&quot; (papel User) nesse grupo, com a senha de
+  secrets/zabbix_grafana_password (gerada por scripts/init-secrets.sh).
+- Pode ser executado de novo: sincroniza as permissões com os grupos de hosts
+  atuais (rode sempre que criar um grupo de hosts novo) e reaplica a senha.
+
+Uso (no servidor da stack, a porta 8082 só escuta em 127.0.0.1):
+    python3 scripts/zabbix-grafana-user.py
+A senha do Admin do Zabbix é pedida no terminal (ou use ZBX_ADMIN_PASSWORD).
+Requer Zabbix 6.0 ou superior.
+&quot;&quot;&quot;
+import argparse
+import getpass
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_SECRET = os.path.join(HERE, &quot;..&quot;, &quot;secrets&quot;, &quot;zabbix_grafana_password&quot;)
+
+
+class Zabbix:
+    def __init__(self, url):
+        self.url = url
+        self.token = None
+        self.n = 0
+
+    def call(self, method, params=None, auth=True):
+        self.n += 1
+        body = json.dumps({
+            &quot;jsonrpc&quot;: &quot;2.0&quot;,
+            &quot;method&quot;: method,
+            &quot;params&quot;: [] if params is None else params,
+            &quot;id&quot;: self.n,
+        }).encode()
+        headers = {&quot;Content-Type&quot;: &quot;application/json-rpc&quot;}
+        if auth and self.token:
+            headers[&quot;Authorization&quot;] = &quot;Bearer &quot; + self.token
+        req = urllib.request.Request(self.url, body, headers)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                resp = json.load(r)
+        except (urllib.error.URLError, OSError) as e:
+            sys.exit(f&quot;Não consegui falar com {self.url}: {e}&quot;)
+        if &quot;error&quot; in resp:
+            e = resp[&quot;error&quot;]
+            sys.exit(f&quot;Zabbix API ({method}): {e.get(&#x27;message&#x27;)} - {e.get(&#x27;data&#x27;)}&quot;)
+        return resp[&quot;result&quot;]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split(&quot;\n&quot;)[0])
+    ap.add_argument(&quot;--url&quot;, default=os.environ.get(&quot;ZBX_URL&quot;, &quot;http://127.0.0.1:8082/api_jsonrpc.php&quot;))
+    ap.add_argument(&quot;--admin-user&quot;, default=os.environ.get(&quot;ZBX_ADMIN_USER&quot;, &quot;Admin&quot;))
+    ap.add_argument(&quot;--secret-file&quot;, default=DEFAULT_SECRET)
+    ap.add_argument(&quot;--username&quot;, default=&quot;grafana&quot;)
+    ap.add_argument(&quot;--group&quot;, default=&quot;Grafana-ReadOnly&quot;)
+    a = ap.parse_args()
+
+    try:
+        with open(a.secret_file) as f:
+            password = f.read().strip()
+    except OSError as e:
+        sys.exit(f&quot;Não consegui ler {a.secret_file} (rode scripts/init-secrets.sh): {e}&quot;)
+    if not password:
+        sys.exit(f&quot;{a.secret_file} está vazio&quot;)
+
+    admin_pass = os.environ.get(&quot;ZBX_ADMIN_PASSWORD&quot;) or getpass.getpass(f&quot;Senha do usuário {a.admin_user} no Zabbix: &quot;)
+
+    z = Zabbix(a.url)
+    ver = z.call(&quot;apiinfo.version&quot;, auth=False)
+    major, minor = (int(x) for x in ver.split(&quot;.&quot;)[:2])
+    print(f&quot;Zabbix API {ver}&quot;)
+    if (major, minor) &lt; (6, 0):
+        sys.exit(&quot;Este script requer Zabbix 6.0 ou superior.&quot;)
+
+    z.token = z.call(&quot;user.login&quot;, {&quot;username&quot;: a.admin_user, &quot;password&quot;: admin_pass}, auth=False)
+
+    # --- grupo de usuários com leitura em todos os grupos de hosts -------------
+    groups = z.call(&quot;hostgroup.get&quot;, {&quot;output&quot;: [&quot;groupid&quot;]})
+    rights = [{&quot;id&quot;: g[&quot;groupid&quot;], &quot;permission&quot;: 2} for g in groups]
+    rights_key = &quot;hostgroup_rights&quot; if (major, minor) &gt;= (6, 2) else &quot;rights&quot;
+
+    found = z.call(&quot;usergroup.get&quot;, {&quot;output&quot;: [&quot;usrgrpid&quot;], &quot;filter&quot;: {&quot;name&quot;: a.group}})
+    if found:
+        usrgrpid = found[0][&quot;usrgrpid&quot;]
+        z.call(&quot;usergroup.update&quot;, {&quot;usrgrpid&quot;: usrgrpid, rights_key: rights})
+        print(f&quot;Grupo &#x27;{a.group}&#x27; atualizado ({len(rights)} grupos de hosts, leitura)&quot;)
+    else:
+        usrgrpid = z.call(&quot;usergroup.create&quot;, {&quot;name&quot;: a.group, rights_key: rights})[&quot;usrgrpids&quot;][0]
+        print(f&quot;Grupo &#x27;{a.group}&#x27; criado ({len(rights)} grupos de hosts, leitura)&quot;)
+
+    # --- papel &quot;User&quot; (tipo 1), sem depender do nome (pode estar traduzido) -----
+    roles = z.call(&quot;role.get&quot;, {&quot;output&quot;: [&quot;roleid&quot;, &quot;name&quot;], &quot;filter&quot;: {&quot;type&quot;: 1}, &quot;sortfield&quot;: &quot;roleid&quot;})
+    if not roles:
+        sys.exit(&quot;Nenhum papel do tipo &#x27;User&#x27; encontrado no Zabbix.&quot;)
+    roleid = roles[0][&quot;roleid&quot;]
+
+    # --- usuário ---------------------------------------------------------------
+    found = z.call(&quot;user.get&quot;, {&quot;output&quot;: [&quot;userid&quot;], &quot;filter&quot;: {&quot;username&quot;: a.username}})
+    usrgrps = [{&quot;usrgrpid&quot;: usrgrpid}]
+    if found:
+        z.call(&quot;user.update&quot;, {&quot;userid&quot;: found[0][&quot;userid&quot;], &quot;passwd&quot;: password, &quot;roleid&quot;: roleid, &quot;usrgrps&quot;: usrgrps})
+        print(f&quot;Usuário &#x27;{a.username}&#x27; atualizado (senha reaplicada)&quot;)
+    else:
+        z.call(&quot;user.create&quot;, {&quot;username&quot;: a.username, &quot;passwd&quot;: password, &quot;roleid&quot;: roleid, &quot;usrgrps&quot;: usrgrps})
+        print(f&quot;Usuário &#x27;{a.username}&#x27; criado&quot;)
+
+    print(&quot;Pronto. No Grafana: Connections &gt; Data sources &gt; Zabbix &gt; &#x27;Save &amp; test&#x27;.&quot;)
+
+
+if __name__ == &quot;__main__&quot;:
+    main()
+</code></pre><p><a href="../scripts/zabbix-grafana-user.py" download>Baixar zabbix-grafana-user.py</a></p></details>
 <details class="script"><summary><code>port-check.py</code></summary><p>Testa portas TCP de um host (host e portas por argumento ou arquivo) e devolve código de saída útil para automação.</p><pre><code>#!/usr/bin/env python3
 &quot;&quot;&quot;Testa se portas TCP de um host respondem (diagnóstico de firewall/serviços).
 

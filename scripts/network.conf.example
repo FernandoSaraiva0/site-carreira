@@ -1,0 +1,15 @@
+# Exemplo de configuração para apply-routing.sh (endereços de documentação, RFC 5737).
+# Servidor com duas NICs, cada uma em uma rede, sem encaminhamento entre elas.
+
+NET_A_IF=eth0;  NET_A_IP=192.0.2.10;    NET_A_GW=192.0.2.1
+NET_B_IF=eth1;  NET_B_IP=198.51.100.10; NET_B_GW=198.51.100.1
+
+# Redes remotas e por qual lado alcançá-las: "<destino> <A|B> [gateway-específico]"
+ROUTES=(
+  "10.10.0.0/24 A"
+  "10.20.0.0/24 B"
+  "10.30.0.0/24 B 198.51.100.254"
+)
+
+ISOLATE_NETS=yes   # bloqueia encaminhamento A<->B no DOCKER-USER
+DEFAULT_VIA=       # vazio, A ou B

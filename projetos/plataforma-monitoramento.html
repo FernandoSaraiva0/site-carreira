@@ -185,6 +185,409 @@ find &quot;$BACKUP_DIR&quot; -mindepth 1 -maxdepth 1 -type d -mtime +&quot;$RETE
 echo &quot;Backup concluído em $DEST&quot;
 du -sh &quot;$DEST&quot;
 </code></pre><p><a href="../scripts/backup-stack.sh" download>Baixar backup-stack.sh</a></p></details>
+<details class="script"><summary><code>init-secrets.sh</code></summary><p>Cria os segredos da stack em arquivos (nunca sobrescreve, reaproveita valores antigos quando o banco já foi inicializado) e guarda só o hash bcrypt da senha do Portainer.</p><pre><code>#!/usr/bin/env bash
+# Cria ./secrets/*. Se já existir um .env antigo com ZABBIX_DB_PASSWORD e
+# GRAFANA_ADMIN_PASSWORD, REAPROVEITA esses valores (o banco do Zabbix já foi
+# inicializado com a senha antiga, então ela precisa ser a mesma).
+# Nunca sobrescreve arquivo existente.
+set -euo pipefail
+cd &quot;$(dirname &quot;$0&quot;)/..&quot;
+
+umask 077
+mkdir -p secrets
+chmod 700 secrets   # protege no host; os arquivos são 444 para o usuário do container ler
+
+gen() { openssl rand -base64 48 | tr -d &#x27;/+=\n&#x27; | cut -c1-28; }
+
+old() {  # valor antigo do .env, sem aspas
+  [[ -f .env ]] || return 0
+  grep -E &quot;^$1=&quot; .env | head -1 | cut -d= -f2- | sed -E &quot;s/^[&#x27;\&quot;]//; s/[&#x27;\&quot;]$//&quot; || true
+}
+
+put() {  # nome valor
+  local f=&quot;secrets/$1&quot;
+  if [[ -s &quot;$f&quot; ]]; then echo &quot;mantido : $f&quot;; return; fi
+  printf &#x27;%s&#x27; &quot;$2&quot; &gt; &quot;$f&quot;
+  chmod 444 &quot;$f&quot;
+  echo &quot;criado  : $f&quot;
+}
+
+ZDB=&quot;$(old ZABBIX_DB_PASSWORD)&quot;;      [[ -n &quot;$ZDB&quot; ]] || { ZDB=&quot;$(gen)&quot;; echo &quot;AVISO: senha nova do PostgreSQL só serve em instalação nova (volume vazio).&quot;; }
+GRF=&quot;$(old GRAFANA_ADMIN_PASSWORD)&quot;;  [[ -n &quot;$GRF&quot; ]] || GRF=&quot;$(gen)&quot;
+
+put zabbix_db_password &quot;$ZDB&quot;
+put grafana_admin_password &quot;$GRF&quot;
+put zabbix_grafana_password &quot;$(gen)&quot;   # usuário somente leitura do Grafana no Zabbix
+
+# Portainer: o arquivo guarda o HASH bcrypt; a senha em texto aparece só aqui.
+if [[ -s secrets/portainer_admin_hash ]]; then
+  echo &quot;mantido : secrets/portainer_admin_hash&quot;
+else
+  PPASS=&quot;$(gen)&quot;
+  HASH=&quot;$(docker run --rm httpd:2.4-alpine htpasswd -nbB admin &quot;$PPASS&quot; | cut -d: -f2)&quot;
+  put portainer_admin_hash &quot;$HASH&quot;
+  echo
+  echo &quot;Senha inicial do Portainer (usuário admin) - anote agora, não será exibida de novo:&quot;
+  echo &quot;  $PPASS&quot;
+fi
+</code></pre><p><a href="../scripts/init-secrets.sh" download>Baixar init-secrets.sh</a></p></details>
+<details class="script"><summary><code>gen-cert.sh</code></summary><p>Gera certificado autoassinado com SAN para cada IP ou nome informado, para Nginx e Portainer, até a emissão por uma CA interna.</p><pre><code>#!/usr/bin/env bash
+# Gera certificado autoassinado (nginx + Portainer) com SAN para cada endereço.
+# Uso: scripts/gen-cert.sh [-d dias] &lt;ip-ou-fqdn&gt; [&lt;ip-ou-fqdn&gt; ...]
+# Ex.:  scripts/gen-cert.sh 192.0.2.10 198.51.100.10
+# O primeiro endereço vira o CN. Para certificado confiável por toda a rede, use
+# uma CA interna e substitua nginx/certs/server.crt e server.key.
+set -euo pipefail
+cd &quot;$(dirname &quot;$0&quot;)/..&quot;
+
+DAYS=825
+if [[ &quot;${1:-}&quot; == &quot;-d&quot; ]]; then DAYS=&quot;${2:?falta o número de dias}&quot;; shift 2; fi
+[[ $# -ge 1 ]] || { echo &quot;uso: $0 [-d dias] &lt;ip-ou-fqdn&gt; [&lt;ip-ou-fqdn&gt; ...]&quot; &gt;&amp;2; exit 2; }
+
+CN=&quot;$1&quot;
+SAN=&quot;DNS:localhost,IP:127.0.0.1&quot;
+for h in &quot;$@&quot;; do
+  if [[ &quot;$h&quot; =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then SAN=&quot;IP:${h},${SAN}&quot;; else SAN=&quot;DNS:${h},${SAN}&quot;; fi
+done
+
+mkdir -p nginx/certs
+umask 077
+openssl req -x509 -nodes -newkey rsa:4096 -sha256 -days &quot;$DAYS&quot; \
+  -keyout nginx/certs/server.key -out nginx/certs/server.crt \
+  -subj &quot;/CN=${CN}&quot; \
+  -addext &quot;subjectAltName=${SAN}&quot;
+chmod 644 nginx/certs/server.crt
+chmod 600 nginx/certs/server.key
+echo &quot;Certificado gerado em nginx/certs/ (CN=${CN}, ${DAYS} dias)&quot;
+openssl x509 -in nginx/certs/server.crt -noout -subject -enddate -ext subjectAltName
+</code></pre><p><a href="../scripts/gen-cert.sh" download>Baixar gen-cert.sh</a></p></details>
+<details class="script"><summary><code>apply-routing.sh</code></summary><p>Policy routing para servidor com duas NICs: tabela por interface, CONNMARK para respostas simétricas, rotas por rede remota e isolamento entre as placas no DOCKER-USER. Tem simulação, aplicação, persistência por systemd, status e remoção.</p><pre><code>#!/usr/bin/env bash
+# Policy routing para servidor com duas NICs (rede A e rede B).
+#
+#   network/apply-routing.sh            # DRY-RUN: só mostra o que faria
+#   network/apply-routing.sh --apply    # aplica em tempo de execução (reboot desfaz)
+#   network/apply-routing.sh --persist  # aplica e instala serviço systemd + sysctl
+#   network/apply-routing.sh --status   # mostra o estado atual
+#   network/apply-routing.sh --remove   # desfaz tudo (runtime e persistência)
+# Opções: -c &lt;arquivo.conf&gt;   --yes (não pergunta)
+#
+# O que faz:
+#  - tabela de rotas própria por NIC (A e B) com rota conectada + gateway;
+#  - marca a conexão pela NIC de entrada (CONNMARK) e roteia as respostas pela
+#    tabela dessa NIC, inclusive as dos containers (tráfego DNAT/forward);
+#  - rotas estáticas para as demais redes na tabela principal (o tráfego dos
+#    containers sai por elas, com masquerade do Docker);
+#  - rp_filter &quot;loose&quot; e arp_ignore/arp_announce para host multi-homed;
+#  - (ISOLATE_NETS=yes) bloqueia encaminhamento A&lt;-&gt;B no DOCKER-USER.
+set -euo pipefail
+
+SELF=&quot;$(readlink -f &quot;$0&quot;)&quot;
+HERE=&quot;$(dirname &quot;$SELF&quot;)&quot;
+CONF=&quot;$HERE/network.conf&quot;
+ACTION=plan
+YES=no
+
+TBL_A=101; TBL_B=102
+PREF_MARK_A=1100; PREF_MARK_B=1101     # fwmark tem prioridade sobre origem
+PREF_SRC_A=1200;  PREF_SRC_B=1201
+UNIT=/etc/systemd/system/monitoring-routing.service
+SYSCTL_FILE=/etc/sysctl.d/90-monitoring-routing.conf
+
+usage() { sed -n &#x27;2,19p&#x27; &quot;$SELF&quot; | sed &#x27;s/^# \{0,1\}//&#x27;; }
+
+while [[ $# -gt 0 ]]; do
+  case &quot;$1&quot; in
+    --apply)   ACTION=apply ;;
+    --persist) ACTION=persist ;;
+    --remove)  ACTION=remove ;;
+    --status)  ACTION=status ;;
+    --yes|-y)  YES=yes ;;
+    -c|--conf) CONF=&quot;${2:?falta o arquivo}&quot;; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo &quot;opção desconhecida: $1&quot; &gt;&amp;2; usage &gt;&amp;2; exit 2 ;;
+  esac
+  shift
+done
+
+[[ -f &quot;$CONF&quot; ]] || { echo &quot;config não encontrada: $CONF&quot; &gt;&amp;2; exit 2; }
+# shellcheck disable=SC1090
+source &quot;$CONF&quot;
+: &quot;${ISOLATE_NETS:=yes}&quot;
+: &quot;${DEFAULT_VIA:=}&quot;
+: &quot;${NET_A_GW:=}&quot;; : &quot;${NET_B_GW:=}&quot;
+
+log()  { printf &#x27;%s\n&#x27; &quot;$*&quot;; }
+warn() { printf &#x27;AVISO: %s\n&#x27; &quot;$*&quot; &gt;&amp;2; }
+run()  { if [[ $ACTION == plan ]]; then printf &#x27;  + %s\n&#x27; &quot;$*&quot;; else &quot;$@&quot;; fi; }
+runq() { if [[ $ACTION == plan ]]; then printf &#x27;  + %s\n&#x27; &quot;$*&quot;; else &quot;$@&quot; 2&gt;/dev/null || true; fi; }
+
+# side A|B  -&gt;  define IF IP GW TBL PREF_MARK PREF_SRC
+side() {
+  case &quot;$1&quot; in
+    A) IF=$NET_A_IF; IP=$NET_A_IP; GW=$NET_A_GW; TBL=$TBL_A; PM=$PREF_MARK_A; PS=$PREF_SRC_A ;;
+    B) IF=$NET_B_IF; IP=$NET_B_IP; GW=$NET_B_GW; TBL=$TBL_B; PM=$PREF_MARK_B; PS=$PREF_SRC_B ;;
+  esac
+}
+
+# route_gw &lt;A|B&gt; &lt;gw-opcional&gt;  -&gt;  gateway efetivo da rota (override ou o da rede)
+route_gw() {
+  if [[ -n ${2:-} ]]; then printf &#x27;%s&#x27; &quot;$2&quot;; else side &quot;$1&quot;; printf &#x27;%s&#x27; &quot;$GW&quot;; fi
+}
+
+conn_net() {  # rede conectada (ex.: 192.0.2.0/24) da interface, pelo IP
+  ip -4 route show dev &quot;$1&quot; proto kernel scope link src &quot;$2&quot; 2&gt;/dev/null | awk &#x27;NR==1{print $1}&#x27;
+}
+
+in_subnet() {  # in_subnet &lt;ip&gt; &lt;cidr&gt;
+  python3 - &quot;$1&quot; &quot;$2&quot; &lt;&lt;&#x27;PY&#x27; 2&gt;/dev/null
+import ipaddress, sys
+sys.exit(0 if ipaddress.ip_address(sys.argv[1]) in ipaddress.ip_network(sys.argv[2], strict=False) else 1)
+PY
+}
+
+validate() {
+  local err=0 s cn r dest via
+  for s in A B; do
+    side &quot;$s&quot;
+    if ! ip -4 -o addr show dev &quot;$IF&quot; 2&gt;/dev/null | grep -qE &quot;inet ${IP//./\\.}/&quot;; then
+      echo &quot;ERRO: a interface $IF não tem o IP $IP (confira com: ip -4 addr show dev $IF)&quot; &gt;&amp;2; err=1
+      continue
+    fi
+    cn=&quot;$(conn_net &quot;$IF&quot; &quot;$IP&quot;)&quot;
+    if [[ -n $GW &amp;&amp; -n $cn ]] &amp;&amp; command -v python3 &gt;/dev/null &amp;&amp; ! in_subnet &quot;$GW&quot; &quot;$cn&quot;; then
+      echo &quot;ERRO: gateway $GW não pertence à rede $cn de $IF&quot; &gt;&amp;2; err=1
+    fi
+  done
+  local gwo g
+  for r in ${ROUTES[@]+&quot;${ROUTES[@]}&quot;}; do
+    read -r dest via gwo _ &lt;&lt;&lt;&quot;$r&quot;
+    case &quot;${via:-?}&quot; in
+      A|B) ;;
+      *) echo &quot;ERRO: rota $dest sem saída definida (use A ou B em network.conf)&quot; &gt;&amp;2; err=1; continue ;;
+    esac
+    g=&quot;$(route_gw &quot;$via&quot; &quot;${gwo:-}&quot;)&quot;
+    if [[ -z $g ]]; then
+      echo &quot;ERRO: rota $dest via $via sem gateway (preencha NET_${via}_GW ou informe o gateway na rota)&quot; &gt;&amp;2; err=1; continue
+    fi
+    side &quot;$via&quot;; cn=&quot;$(conn_net &quot;$IF&quot; &quot;$IP&quot;)&quot;
+    if [[ -n $cn ]] &amp;&amp; command -v python3 &gt;/dev/null &amp;&amp; ! in_subnet &quot;$g&quot; &quot;$cn&quot;; then
+      echo &quot;ERRO: rota $dest: gateway $g fora da rede $cn de $IF&quot; &gt;&amp;2; err=1
+    fi
+  done
+  case &quot;$DEFAULT_VIA&quot; in
+    &quot;&quot;) ;;
+    A) [[ -n $NET_A_GW ]] || { echo &quot;ERRO: DEFAULT_VIA=A, mas NET_A_GW está vazio&quot; &gt;&amp;2; err=1; } ;;
+    B) [[ -n $NET_B_GW ]] || { echo &quot;ERRO: DEFAULT_VIA=B, mas NET_B_GW está vazio&quot; &gt;&amp;2; err=1; } ;;
+    *) echo &quot;ERRO: DEFAULT_VIA deve ser vazio, A ou B&quot; &gt;&amp;2; err=1 ;;
+  esac
+  return $err
+}
+
+confirm() {
+  [[ $YES == yes ]] &amp;&amp; return 0
+  echo &quot;Isto altera rotas, regras e iptables deste servidor.&quot;
+  echo &quot;Se estiver conectado por SSH numa dessas NICs, mantenha uma segunda sessão aberta.&quot;
+  echo &quot;Sem --persist, um reboot desfaz tudo.&quot;
+  read -r -p &quot;Continuar? [s/N] &quot; a
+  [[ $a =~ ^[sSyY]$ ]] || { echo &quot;cancelado&quot;; exit 1; }
+}
+
+rule_reset() {  # remove TODAS as regras com essa prioridade
+  if [[ $ACTION == plan ]]; then printf &#x27;  + ip rule del pref %s (se existir)\n&#x27; &quot;$1&quot;
+  else while ip rule del pref &quot;$1&quot; 2&gt;/dev/null; do :; done; fi
+}
+
+hook() {  # hook &lt;tabela&gt; &lt;chain-pai&gt; &lt;chain-nossa&gt;  (idempotente)
+  if [[ $ACTION == plan ]]; then printf &#x27;  + garantir salto %s -&gt; %s (tabela %s)\n&#x27; &quot;$2&quot; &quot;$3&quot; &quot;$1&quot;
+  else iptables -t &quot;$1&quot; -C &quot;$2&quot; -j &quot;$3&quot; 2&gt;/dev/null || iptables -t &quot;$1&quot; -I &quot;$2&quot; 1 -j &quot;$3&quot;; fi
+}
+
+chain_new() {  # chain_new &lt;tabela&gt; &lt;chain&gt;  (cria se não existir e esvazia)
+  runq iptables -t &quot;$1&quot; -N &quot;$2&quot;
+  run  iptables -t &quot;$1&quot; -F &quot;$2&quot;
+}
+
+do_sysctl() {
+  local k
+  log &quot;== sysctl (rp_filter loose; arp_ignore/announce nas NICs)&quot;
+  for k in \
+    net.ipv4.conf.all.rp_filter=2 net.ipv4.conf.default.rp_filter=2 \
+    &quot;net.ipv4.conf.$NET_A_IF.rp_filter=2&quot; &quot;net.ipv4.conf.$NET_B_IF.rp_filter=2&quot; \
+    &quot;net.ipv4.conf.$NET_A_IF.arp_ignore=1&quot; &quot;net.ipv4.conf.$NET_B_IF.arp_ignore=1&quot; \
+    &quot;net.ipv4.conf.$NET_A_IF.arp_announce=2&quot; &quot;net.ipv4.conf.$NET_B_IF.arp_announce=2&quot;; do
+    run sysctl -qw &quot;$k&quot;
+  done
+}
+
+do_tables() {
+  local s cn r dest via
+  for s in A B; do
+    side &quot;$s&quot;
+    log &quot;== NIC $IF ($IP): tabela $TBL&quot;
+    cn=&quot;$(conn_net &quot;$IF&quot; &quot;$IP&quot; || true)&quot;; [[ -n $cn ]] || cn=&quot;&lt;rede conectada de $IF&gt;&quot;
+    run ip route replace &quot;$cn&quot; dev &quot;$IF&quot; src &quot;$IP&quot; table &quot;$TBL&quot;
+    [[ -z $GW ]] || run ip route replace default via &quot;$GW&quot; dev &quot;$IF&quot; table &quot;$TBL&quot;
+    rule_reset &quot;$PM&quot;; run ip rule add fwmark &quot;$TBL&quot; lookup &quot;$TBL&quot; pref &quot;$PM&quot;
+    rule_reset &quot;$PS&quot;; run ip rule add from &quot;$IP/32&quot; lookup &quot;$TBL&quot; pref &quot;$PS&quot;
+  done
+
+  log &quot;== Rotas para as demais redes (tabela principal + tabela da NIC)&quot;
+  local gwo g
+  for r in ${ROUTES[@]+&quot;${ROUTES[@]}&quot;}; do
+    read -r dest via gwo _ &lt;&lt;&lt;&quot;$r&quot;
+    g=&quot;$(route_gw &quot;${via:-A}&quot; &quot;${gwo:-}&quot;)&quot;
+    side &quot;${via:-A}&quot;
+    [[ -n $g ]] || { warn &quot;pulando $dest (sem gateway)&quot;; continue; }
+    run ip route replace &quot;$dest&quot; via &quot;$g&quot; dev &quot;$IF&quot;
+    run ip route replace &quot;$dest&quot; via &quot;$g&quot; dev &quot;$IF&quot; table &quot;$TBL&quot;
+  done
+
+  if [[ -n $DEFAULT_VIA ]]; then
+    side &quot;$DEFAULT_VIA&quot;
+    log &quot;== Rota padrão via $IF ($GW)&quot;
+    run ip route replace default via &quot;$GW&quot; dev &quot;$IF&quot;
+  fi
+}
+
+do_marks() {
+  log &quot;== Marca de conexão pela NIC de entrada (respostas simétricas)&quot;
+  chain_new mangle MON_MARK
+  run iptables -t mangle -A MON_MARK -i &quot;$NET_A_IF&quot; -m conntrack --ctstate NEW -j CONNMARK --set-mark &quot;$TBL_A&quot;
+  run iptables -t mangle -A MON_MARK -i &quot;$NET_B_IF&quot; -m conntrack --ctstate NEW -j CONNMARK --set-mark &quot;$TBL_B&quot;
+  run iptables -t mangle -A MON_MARK -j CONNMARK --restore-mark
+  hook mangle PREROUTING MON_MARK
+  chain_new mangle MON_MARK_OUT
+  run iptables -t mangle -A MON_MARK_OUT -j CONNMARK --restore-mark
+  hook mangle OUTPUT MON_MARK_OUT
+}
+
+do_isolate() {
+  [[ $ISOLATE_NETS == yes ]] || { log &quot;== Isolamento A&lt;-&gt;B desativado (ISOLATE_NETS=$ISOLATE_NETS)&quot;; return 0; }
+  log &quot;== Isolamento: sem encaminhamento entre $NET_A_IF e $NET_B_IF&quot;
+  if [[ $ACTION != plan ]] &amp;&amp; ! iptables -nL DOCKER-USER &gt;/dev/null 2&gt;&amp;1; then
+    warn &quot;chain DOCKER-USER não existe (Docker parado?). Suba o Docker e rode de novo.&quot;
+    return 0
+  fi
+  chain_new filter MON_ISOLATE
+  run iptables -A MON_ISOLATE -i &quot;$NET_A_IF&quot; -o &quot;$NET_B_IF&quot; -j DROP
+  run iptables -A MON_ISOLATE -i &quot;$NET_B_IF&quot; -o &quot;$NET_A_IF&quot; -j DROP
+  run iptables -A MON_ISOLATE -j RETURN
+  hook filter DOCKER-USER MON_ISOLATE
+}
+
+do_apply() { do_sysctl; do_tables; do_marks; do_isolate; }
+
+do_persist_files() {
+  log &quot;== Persistência (systemd + sysctl)&quot;
+  if [[ $ACTION == plan ]]; then
+    printf &#x27;  + gravar %s e %s; systemctl enable monitoring-routing.service\n&#x27; &quot;$SYSCTL_FILE&quot; &quot;$UNIT&quot;; return 0
+  fi
+  cat &gt; &quot;$SYSCTL_FILE&quot; &lt;&lt;EOF
+# gerado por apply-routing.sh
+net.ipv4.conf.all.rp_filter = 2
+net.ipv4.conf.default.rp_filter = 2
+net.ipv4.conf.$NET_A_IF.rp_filter = 2
+net.ipv4.conf.$NET_B_IF.rp_filter = 2
+net.ipv4.conf.$NET_A_IF.arp_ignore = 1
+net.ipv4.conf.$NET_B_IF.arp_ignore = 1
+net.ipv4.conf.$NET_A_IF.arp_announce = 2
+net.ipv4.conf.$NET_B_IF.arp_announce = 2
+EOF
+  cat &gt; &quot;$UNIT&quot; &lt;&lt;EOF
+[Unit]
+Description=Roteamento (policy routing) das duas NICs da stack de monitoramento
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$SELF --apply --yes -c $CONF
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable monitoring-routing.service
+  log &quot;Serviço instalado. Se mover este diretório, rode --persist de novo.&quot;
+}
+
+do_remove() {
+  local s r dest via
+  log &quot;== Removendo configuração&quot;
+  for s in A B; do
+    side &quot;$s&quot;
+    rule_reset &quot;$PM&quot;; rule_reset &quot;$PS&quot;
+    runq ip route flush table &quot;$TBL&quot;
+  done
+  local gwo g
+  for r in ${ROUTES[@]+&quot;${ROUTES[@]}&quot;}; do
+    read -r dest via gwo _ &lt;&lt;&lt;&quot;$r&quot;
+    case &quot;${via:-}&quot; in
+      A|B) g=&quot;$(route_gw &quot;$via&quot; &quot;${gwo:-}&quot;)&quot;; side &quot;$via&quot;
+           [[ -z $g ]] || runq ip route del &quot;$dest&quot; via &quot;$g&quot; dev &quot;$IF&quot; ;;
+    esac
+  done
+  for c in &quot;mangle PREROUTING MON_MARK&quot; &quot;mangle OUTPUT MON_MARK_OUT&quot; &quot;filter DOCKER-USER MON_ISOLATE&quot;; do
+    read -r t p ch &lt;&lt;&lt;&quot;$c&quot;
+    runq iptables -t &quot;$t&quot; -D &quot;$p&quot; -j &quot;$ch&quot;
+    runq iptables -t &quot;$t&quot; -F &quot;$ch&quot;
+    runq iptables -t &quot;$t&quot; -X &quot;$ch&quot;
+  done
+  if [[ $ACTION != plan ]]; then
+    systemctl disable monitoring-routing.service 2&gt;/dev/null || true
+    rm -f &quot;$UNIT&quot; &quot;$SYSCTL_FILE&quot;
+    systemctl daemon-reload 2&gt;/dev/null || true
+  fi
+  log &quot;Removido. As rotas estáticas do sistema (netplan/interfaces) não foram tocadas.&quot;
+}
+
+do_status() {
+  log &quot;== ip rule&quot;;                 ip rule
+  log &quot;== tabela $TBL_A ($NET_A_IF)&quot;; ip route show table &quot;$TBL_A&quot; || true
+  log &quot;== tabela $TBL_B ($NET_B_IF)&quot;; ip route show table &quot;$TBL_B&quot; || true
+  log &quot;== rotas (principal)&quot;;       ip route
+  log &quot;== mangle&quot;;                  iptables -t mangle -S MON_MARK 2&gt;/dev/null || true
+  log &quot;== isolamento&quot;;              iptables -S MON_ISOLATE 2&gt;/dev/null || true
+  log &quot;== sysctl&quot;;                  sysctl net.ipv4.ip_forward net.ipv4.conf.all.rp_filter
+  [[ -f $UNIT ]] &amp;&amp; log &quot;== serviço: $(systemctl is-enabled monitoring-routing.service 2&gt;/dev/null)&quot;
+  log
+  log &quot;Testes: de um host em cada rede, acesse https://&lt;IP-da-NIC&gt;/ ; no servidor:&quot;
+  log &quot;  ip route get &lt;ip-de-uma-rede-remota&gt;      # deve sair pela NIC/gateway configurados&quot;
+  log &quot;  ip route get &lt;ip-cliente&gt; mark $TBL_A     # resposta pela NIC A&quot;
+}
+
+case &quot;$ACTION&quot; in
+  status) do_status ;;
+  remove) confirm; do_remove ;;
+  plan)
+    log &quot;# DRY-RUN: nada será alterado. Use --apply para aplicar.&quot;
+    if validate; then log &quot;# validação: OK&quot;; else warn &quot;há pendências acima; --apply será recusado.&quot;; fi
+    do_apply ;;
+  apply|persist)
+    validate || { echo &quot;Corrija o network.conf e rode de novo.&quot; &gt;&amp;2; exit 1; }
+    confirm
+    do_apply
+    [[ $ACTION == persist ]] &amp;&amp; do_persist_files
+    log &quot;Concluído. Verifique com: $0 --status&quot; ;;
+esac
+</code></pre><p><a href="../scripts/apply-routing.sh" download>Baixar apply-routing.sh</a></p></details>
+<details class="script"><summary><code>network.conf.example</code></summary><p>Exemplo de configuração do apply-routing.sh, com endereços de documentação (RFC 5737).</p><pre><code># Exemplo de configuração para apply-routing.sh (endereços de documentação, RFC 5737).
+# Servidor com duas NICs, cada uma em uma rede, sem encaminhamento entre elas.
+
+NET_A_IF=eth0;  NET_A_IP=192.0.2.10;    NET_A_GW=192.0.2.1
+NET_B_IF=eth1;  NET_B_IP=198.51.100.10; NET_B_GW=198.51.100.1
+
+# Redes remotas e por qual lado alcançá-las: &quot;&lt;destino&gt; &lt;A|B&gt; [gateway-específico]&quot;
+ROUTES=(
+  &quot;10.10.0.0/24 A&quot;
+  &quot;10.20.0.0/24 B&quot;
+  &quot;10.30.0.0/24 B 198.51.100.254&quot;
+)
+
+ISOLATE_NETS=yes   # bloqueia encaminhamento A&lt;-&gt;B no DOCKER-USER
+DEFAULT_VIA=       # vazio, A ou B
+</code></pre><p><a href="../scripts/network.conf.example" download>Baixar network.conf.example</a></p></details>
 <details class="script"><summary><code>gen-nagios-inventory.py</code></summary><p>Gera a configuração do Nagios a partir do mesmo CSV, com hostgroups por site e tipo e o gateway de cada rede como parent, evitando enxurrada de alertas quando um link cai.</p><pre><code>#!/usr/bin/env python3
 &quot;&quot;&quot;Gera nagios_conf/inventario.cfg a partir de inventario/equipamentos.csv.
 
